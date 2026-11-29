@@ -1,0 +1,202 @@
+SELECT FORMAT_TIMESTAMP('%Y-%m', started_at) AS month, COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`
+GROUP BY 1
+ORDER BY 1;
+
+
+-- Total rows and date range
+SELECT COUNT(*) AS total_rows, MIN(started_at) AS first_ride, MAX(started_at) AS last_ride
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`;
+
+
+SELECT
+ COUNTIF(ride_id IS NULL)            AS null_ride_id,
+ COUNTIF(started_at IS NULL)         AS null_start,
+ COUNTIF(ended_at IS NULL)           AS null_end,
+ COUNTIF(member_casual IS NULL)      AS null_member_type,
+ COUNTIF(start_station_name IS NULL) AS null_start_station,
+ COUNT(*) - COUNT(DISTINCT ride_id)  AS duplicate_ride_ids
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`;
+
+
+-- Step 4: Missing station share in raw data
+SELECT
+ COUNTIF(start_station_name IS NULL) AS missing_start_station,
+ COUNT(*) AS total_rides,
+ ROUND(COUNTIF(start_station_name IS NULL) / COUNT(*), 3) AS share_missing
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`;
+
+
+-- Step 5: Problem rides in raw data
+SELECT
+ COUNTIF(TIMESTAMP_DIFF(ended_at, started_at, SECOND) < 0)      AS negative_rides,
+ COUNTIF(TIMESTAMP_DIFF(ended_at, started_at, SECOND) < 60)     AS under_1_min,
+ COUNTIF(TIMESTAMP_DIFF(ended_at, started_at, SECOND) > 86400)  AS over_24_hrs
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`;
+
+-- Step 6a: Reset (remove the old clean table)
+DROP TABLE IF EXISTS `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`;
+
+-- Step 6b: Build the clean table
+CREATE OR REPLACE TABLE `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean` AS
+SELECT
+ ride_id,
+ rideable_type,
+ started_at,
+ ended_at,
+ start_station_name,
+ member_casual,
+ TIMESTAMP_DIFF(ended_at, started_at, SECOND) / 60.0 AS ride_length_min,
+ FORMAT_TIMESTAMP('%A', started_at)                    AS day_of_week,
+ EXTRACT(DAYOFWEEK FROM started_at)                    AS day_num,
+ FORMAT_TIMESTAMP('%B', started_at)                    AS month_name,
+ FORMAT_TIMESTAMP('%Y-%m', started_at)                 AS year_month,
+ EXTRACT(HOUR FROM started_at)                         AS start_hour,
+ IF(EXTRACT(DAYOFWEEK FROM started_at) IN (1, 7), 'Weekend', 'Weekday') AS day_type
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`
+WHERE ride_id IS NOT NULL
+ AND started_at IS NOT NULL
+ AND ended_at IS NOT NULL
+ AND member_casual IN ('member', 'casual')
+ AND started_at >= TIMESTAMP('2025-11-01')
+ AND started_at <  TIMESTAMP('2026-11-01')
+ AND TIMESTAMP_DIFF(ended_at, started_at, SECOND) BETWEEN 60 AND 86400
+QUALIFY ROW_NUMBER() OVER (PARTITION BY ride_id ORDER BY started_at) = 1;
+
+
+-- Step 7: Verify trips_clean covers exactly 12 months
+SELECT year_month, COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1
+ORDER BY 1;
+
+
+-- Step 8: Cleaning log, rows before vs after
+SELECT 'Raw data (all loaded rows)' AS step, COUNT(*) AS row_count
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`
+UNION ALL
+SELECT 'After cleaning (Nov 2025 - Oct 2026)', COUNT(*)
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`;
+
+-- Step 8b (optional): rows removed by each rule
+SELECT
+ COUNTIF(started_at < TIMESTAMP('2025-11-01') OR started_at >= TIMESTAMP('2026-11-01')) AS outside_12_month_window,
+ COUNTIF(started_at >= TIMESTAMP('2025-11-01') AND started_at < TIMESTAMP('2026-11-01')
+         AND TIMESTAMP_DIFF(ended_at, started_at, SECOND) < 60) AS under_1_min_in_window,
+ COUNTIF(started_at >= TIMESTAMP('2025-11-01') AND started_at < TIMESTAMP('2026-11-01')
+         AND TIMESTAMP_DIFF(ended_at, started_at, SECOND) > 86400) AS over_24_hrs_in_window
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_raw`;
+
+-- Step 9: Sanity check on trips_clean
+SELECT
+ MIN(ride_length_min) AS min_ride,                 -- should be 1 or more
+ MAX(ride_length_min) AS max_ride,                 -- should be 1440 or less
+ COUNT(*) - COUNT(DISTINCT ride_id) AS duplicates  -- should be 0
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`;
+
+-- Check A: Distinct values in category columns
+SELECT 'member_casual' AS column_name, member_casual AS value, COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+UNION ALL
+SELECT 'rideable_type', rideable_type, COUNT(*)
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY 1, 3 DESC;
+
+-- Check B: Blanks, odd timestamps, ID format
+SELECT
+ COUNTIF(rideable_type IS NULL OR TRIM(rideable_type) = '')  AS blank_bike_type,
+ COUNTIF(start_station_name IS NOT NULL
+         AND TRIM(start_station_name) = '')                   AS blank_station_text,
+ COUNTIF(ended_at <= started_at)                              AS end_not_after_start,
+ COUNTIF(started_at > CURRENT_TIMESTAMP())                    AS starts_in_future,
+ MIN(LENGTH(ride_id)) AS min_id_length,
+ MAX(LENGTH(ride_id)) AS max_id_length
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`;
+
+-- Check B2: Ride ID length distribution
+SELECT LENGTH(ride_id) AS id_length, COUNT(*) AS rides,
+      MIN(year_month) AS first_month, MAX(year_month) AS last_month
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1
+ORDER BY 1;
+
+-- Step 10: Overall comparison, members vs casual
+SELECT
+ member_casual,
+ COUNT(*) AS rides,
+ ROUND(COUNT(*) / SUM(COUNT(*)) OVER (), 3) AS share_of_rides,
+ ROUND(AVG(ride_length_min), 1) AS avg_min,
+ ROUND(APPROX_QUANTILES(ride_length_min, 100)[OFFSET(50)], 1) AS median_min
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY member_casual;
+
+
+-- Step 11: By day of week
+SELECT
+ member_casual, day_num, day_of_week,
+ COUNT(*) AS rides,
+ ROUND(AVG(ride_length_min), 1) AS avg_min,
+ ROUND(APPROX_QUANTILES(ride_length_min, 100)[OFFSET(50)], 1) AS median_min
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2, 3
+ORDER BY member_casual, day_num;
+
+
+-- Step 12: Weekday vs weekend
+SELECT
+ member_casual, day_type,
+ COUNT(*) AS rides,
+ ROUND(COUNT(*) / SUM(COUNT(*)) OVER (PARTITION BY member_casual), 3) AS share
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- Step 13: By month
+SELECT
+ member_casual, year_month,
+ COUNT(*) AS rides,
+ ROUND(AVG(ride_length_min), 1) AS avg_min
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY member_casual, year_month;
+
+-- Step 14: By hour of day
+SELECT member_casual, start_hour, COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY member_casual, start_hour;
+
+-- Step 15: Bike type by rider type
+SELECT
+ member_casual, rideable_type,
+ COUNT(*) AS rides,
+ ROUND(COUNT(*) / SUM(COUNT(*)) OVER (PARTITION BY member_casual), 3) AS share
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- Step 16: Top 10 start stations for casual riders
+SELECT start_station_name, COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+WHERE member_casual = 'casual' AND start_station_name IS NOT NULL
+GROUP BY 1
+ORDER BY rides DESC
+LIMIT 10;
+
+-- Step 17: Ride-length buckets
+SELECT
+ member_casual,
+ CASE
+   WHEN ride_length_min < 10 THEN '1. Under 10 min'
+   WHEN ride_length_min < 30 THEN '2. 10-30 min'
+   WHEN ride_length_min < 60 THEN '3. 30-60 min'
+   ELSE '4. Over 60 min'
+ END AS length_bucket,
+ COUNT(*) AS rides
+FROM `project-ffd17ee9-44fc-418f-a7c.cyclistic.trips_clean`
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+
